@@ -28,8 +28,11 @@
 #
 # ============================================================================
 
+import json
 import os
 import random
+from datetime import datetime, timezone
+from pathlib import Path
 from typing import Dict, List, Set, Tuple
 
 import discord
@@ -70,6 +73,42 @@ TEST_GUILD = discord.Object(id=int(GUILD_ID)) if GUILD_ID else None
 # ============================================================================
 
 omit_lists: Dict[Tuple[int, int], Set[int]] = {}
+
+
+# ============================================================================
+# Usage Logging (JSON Lines)
+# ============================================================================
+#
+# Every slash-command invocation is appended to  usage_log.jsonl  as a single
+# JSON object per line.  Run  view_stats.py  to see analytics.
+# ============================================================================
+
+_LOG_PATH = Path(__file__).parent / "usage_log.jsonl"
+
+
+def log_command(
+    interaction: discord.Interaction,
+    command_name: str,
+    targets: List[int] | None = None,
+) -> None:
+    """Append one JSON line to the usage log file.
+
+    *targets* is an optional list of user IDs that were acted upon
+    (e.g. drafted players in /maketeam, or the omitted member in /omit).
+    """
+    entry = {
+        "timestamp": datetime.now(timezone.utc).isoformat(),
+        "command": command_name,
+        "user_id": interaction.user.id,
+        "user_name": str(interaction.user),
+        "guild_id": interaction.guild_id,
+        "guild_name": interaction.guild.name if interaction.guild else None,
+        "guild_member_count": interaction.guild.member_count if interaction.guild else None,
+    }
+    if targets:
+        entry["targets"] = targets
+    with open(_LOG_PATH, "a", encoding="utf-8") as f:
+        f.write(json.dumps(entry) + "\n")
 
 
 def _get_omit_key(interaction: discord.Interaction) -> Tuple[int, int]:
@@ -217,6 +256,7 @@ async def omit(interaction: discord.Interaction, member: discord.Member) -> None
     Add a member to the invoker's personal omit list for this guild.
     The omit list persists until the user runs /include or /omit-clear.
     """
+    log_command(interaction, "omit", targets=[member.id])
     # Prevent omitting bots (they're already excluded from drafts).
     if member.bot:
         await interaction.response.send_message(
@@ -269,6 +309,7 @@ async def include(interaction: discord.Interaction, member: discord.Member) -> N
     """
     Remove a member from the invoker's personal omit list.
     """
+    log_command(interaction, "include")
     key = _get_omit_key(interaction)
     omitted = omit_lists.get(key, set())
 
@@ -304,6 +345,7 @@ async def omit_list(interaction: discord.Interaction) -> None:
     Display the invoker's current omit list as an ephemeral message.
     Shows display names with mentions so the user knows exactly who's omitted.
     """
+    log_command(interaction, "omit-list")
     key = _get_omit_key(interaction)
     omitted = omit_lists.get(key, set())
 
@@ -335,6 +377,7 @@ async def omit_clear(interaction: discord.Interaction) -> None:
     """
     Wipe the invoker's omit list entirely.
     """
+    log_command(interaction, "omit-clear")
     key = _get_omit_key(interaction)
 
     if key not in omit_lists or not omit_lists[key]:
@@ -362,8 +405,8 @@ async def omit_clear(interaction: discord.Interaction) -> None:
     name="maketeam",
     description="Randomly draft voice-channel members into N teams.",
 )
-@app_commands.describe(n="Number of teams to create (minimum 2)")
-async def maketeam(interaction: discord.Interaction, n: int) -> None:
+@app_commands.describe(teams="Number of teams to create (minimum 2)")
+async def maketeam(interaction: discord.Interaction, teams: int) -> None:
     """
     Main entrypoint for the /maketeam command.
 
@@ -375,13 +418,12 @@ async def maketeam(interaction: discord.Interaction, n: int) -> None:
       5. Validate enough remaining players for n teams.
       6. Shuffle, divide, format, and post the results.
     """
-
     # ------------------------------------------------------------------
     # 1. Input validation
     # ------------------------------------------------------------------
-    if n < 2:
+    if teams < 2:
         await interaction.response.send_message(
-            "❌ You need at least **2** teams. Usage: `/maketeam n:2`",
+            "❌ You need at least **2** teams. Usage: `/maketeam teams:2`",
             ephemeral=True,
         )
         return
@@ -432,7 +474,7 @@ async def maketeam(interaction: discord.Interaction, n: int) -> None:
     # ------------------------------------------------------------------
     # 5. Validate enough eligible players for n teams
     # ------------------------------------------------------------------
-    if len(eligible) < n:
+    if len(eligible) < teams:
         omit_note = ""
         if skipped:
             skipped_names = ", ".join(f"**{m.display_name}**" for m in skipped)
@@ -443,7 +485,7 @@ async def maketeam(interaction: discord.Interaction, n: int) -> None:
         await interaction.response.send_message(
             f"❌ Only **{len(eligible)}** eligible members in "
             f"**{voice_channel.name}** (after omissions), but you "
-            f"requested **{n}** teams. Need at least as many players "
+            f"requested **{teams}** teams. Need at least as many players "
             f"as teams.{omit_note}",
             ephemeral=True,
         )
@@ -453,8 +495,8 @@ async def maketeam(interaction: discord.Interaction, n: int) -> None:
     # 6. Divide into teams and display results
     # ------------------------------------------------------------------
     eligible_ids = [m.id for m in eligible]
-    teams, undrafted = divide_into_teams(eligible_ids, n)
-    embed = format_teams_embed(teams, undrafted)
+    drafted_teams, undrafted = divide_into_teams(eligible_ids, teams)
+    embed = format_teams_embed(drafted_teams, undrafted)
 
     # If anyone was omitted, note it in the embed footer.
     if skipped:
@@ -465,7 +507,10 @@ async def maketeam(interaction: discord.Interaction, n: int) -> None:
 
     # Build a top-level mention string so pings actually fire
     # (embeds alone don't ping).
-    all_ids = [uid for team in teams for uid in team] + undrafted
+    all_ids = [uid for team in drafted_teams for uid in team] + undrafted
+
+    # Log with all participants (eligible + undrafted) as targets.
+    log_command(interaction, "maketeam", targets=all_ids)
     ping_str = " ".join(f"<@{uid}>" for uid in all_ids)
 
     await interaction.response.send_message(
@@ -484,6 +529,7 @@ async def on_ready() -> None:
     """Log a confirmation message when the bot is online."""
     print(f"[OK] Logged in as {bot.user} (ID: {bot.user.id})")  # type: ignore[union-attr]
     print(f"[OK] Connected to {len(bot.guilds)} guild(s)")
+    print(f"[OK] Usage log: {_LOG_PATH}")
     print("-" * 40)
 
 
