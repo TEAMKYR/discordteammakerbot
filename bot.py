@@ -100,10 +100,12 @@ def log_command(
         "timestamp": datetime.now(timezone.utc).isoformat(),
         "command": command_name,
         "user_id": interaction.user.id,
-        "user_name": str(interaction.user),
         "guild_id": interaction.guild_id,
         "guild_name": interaction.guild.name if interaction.guild else None,
-        "guild_member_count": interaction.guild.member_count if interaction.guild else None,
+        "guild_member_count": (
+            sum(1 for m in interaction.guild.members if not m.bot)
+            if interaction.guild else None
+        ),
     }
     if targets:
         entry["targets"] = targets

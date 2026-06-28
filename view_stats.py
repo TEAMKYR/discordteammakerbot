@@ -4,8 +4,7 @@
 #
 # Run this script to see bot usage statistics from the JSON log.
 #
-#   python view_stats.py              — show all stats
-#   python view_stats.py --recent 20  — show the 20 most recent invocations
+#   python view_stats.py
 #
 # No extra dependencies required (stdlib only).
 # ============================================================================
@@ -79,6 +78,14 @@ def show_overview(entries: list[dict]) -> None:
                 applicant_ids.add(tid)
     print(f"  Total applicants (drafted / omitted): {len(applicant_ids)}")
 
+    # Unique Invokers — distinct user IDs that have run any command.
+    invoker_ids: set[int] = set()
+    for e in entries:
+        uid = e.get("user_id")
+        if uid is not None:
+            invoker_ids.add(uid)
+    print(f"  Unique invokers: {len(invoker_ids)}")
+
 
 def show_command_breakdown(entries: list[dict]) -> None:
     print_divider("📋  COMMANDS BREAKDOWN")
@@ -116,37 +123,12 @@ def show_top_guilds(entries: list[dict], limit: int = 10) -> None:
         print(f"  {rank:>2}. {name:<30}  {cnt:>5} calls   (ID: {gid})")
 
 
-
-
-
-def show_recent(entries: list[dict], count: int = 10) -> None:
-    print_divider(f"🕐  {count} MOST RECENT INVOCATIONS")
-    recent = entries[-count:]
-    for e in reversed(recent):
-        ts = e.get("timestamp", "?")[:19].replace("T", " ")
-        cmd = e.get("command", "?")
-        user = e.get("user_name", "?")
-        guild = e.get("guild_name", "?")
-        print(f"  {ts}   /{cmd:<12}  by {user:<25}  in {guild}")
-
-
 def main() -> None:
     entries = load_entries()
-
-    # Parse --recent N flag
-    recent_count = 10
-    if "--recent" in sys.argv:
-        idx = sys.argv.index("--recent")
-        if idx + 1 < len(sys.argv):
-            try:
-                recent_count = int(sys.argv[idx + 1])
-            except ValueError:
-                pass
 
     show_overview(entries)
     show_command_breakdown(entries)
     show_top_guilds(entries)
-    show_recent(entries, recent_count)
 
     print(f"\n{'─' * 50}")
     print(f"  Log file: {LOG_PATH}")
