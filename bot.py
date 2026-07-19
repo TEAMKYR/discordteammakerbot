@@ -13,6 +13,7 @@
 #   - Send Messages
 #   - Use Slash Commands
 #   - Read Message History
+#   - Move Members
 #
 # Intents Required (enable in Discord Developer Portal):
 #   - Server Members Intent (Privileged)
@@ -24,11 +25,17 @@
 #   /draftstart          — Start a snake draft with specified captains.
 #   /pick member         — Pick a member during an active snake draft.
 #   /draftstop           — Cancel/end an active snake draft.
+#   /draft-remove member — Remove a member from an active draft.
+#   /draft-include member— Add a member to an active draft pool.
+#   /draft-pause         — Pause the active draft (freezes timers).
+#   /draft-resume        — Resume a paused draft.
 #   /omit member         — Add a user to your personal omit list.
 #   /include member      — Remove a user from your personal omit list.
 #   /omit-list           — View your current omit list.
 #   /omit-clear          — Clear your entire omit list.
 #   /commands            — List all available commands and what they do.
+#   /coinflip            — Flip a coin (heads or tails).
+#   /roll sides          — Roll a die with N sides (default 6).
 #
 # ============================================================================
 
@@ -107,6 +114,8 @@ class DraftSession:
     turn_index: int = 0  # Current position in snake_order
     snake_order: List[int] = field(default_factory=list)
     timeout_task: Optional[asyncio.Task] = field(default=None, repr=False)
+    pending_bonus_picks: List[int] = field(default_factory=list)  # captain IDs queued for bonus picks
+    paused: bool = False  # True while draft is paused via /draft-pause
 
     def current_captain_id(self) -> int:
         """Return the user ID of the captain whose turn it is."""
@@ -453,7 +462,8 @@ async def commands(interaction: discord.Interaction) -> None:
     embed.add_field(
         name="`/maketeam [teams]`",
         value="Randomly draft voice-channel members into N teams (minimum 2).\n"
-              "Filters out any members on your personal omit list.",
+              "Filters out any members on your personal omit list.\n"
+              "After drafting, offers to move each team to a separate VC.",
         inline=False,
     )
     embed.add_field(
@@ -501,8 +511,42 @@ async def commands(interaction: discord.Interaction) -> None:
         inline=False,
     )
     embed.add_field(
+        name="`/draft-remove [member]`",
+        value="Remove a member from the active draft. If they were on a team,\n"
+              "that captain gets a bonus pick. Requires confirmation.",
+        inline=False,
+    )
+    embed.add_field(
+        name="`/draft-include [member]`",
+        value="Add a member to the active draft pool (they don't need to be\n"
+              "in the voice channel). Requires confirmation.",
+        inline=False,
+    )
+    embed.add_field(
+        name="`/draft-pause`",
+        value="Pause the active draft. Freezes the pick timer and blocks\n"
+              "`/pick` until resumed. Only the organizer can use this.",
+        inline=False,
+    )
+    embed.add_field(
+        name="`/draft-resume`",
+        value="Resume a paused draft. Restarts the pick timer from scratch\n"
+              "and announces the current captain's turn.",
+        inline=False,
+    )
+    embed.add_field(
         name="`/commands`",
         value="List all available commands and what they do (this command).",
+        inline=False,
+    )
+    embed.add_field(
+        name="`/coinflip`",
+        value="Flip a coin — returns Heads or Tails.",
+        inline=False,
+    )
+    embed.add_field(
+        name="`/roll [sides]`",
+        value="Roll a die with N sides (default 6). Range: 2–100.",
         inline=False,
     )
     await interaction.response.send_message(embed=embed, ephemeral=True)
@@ -740,6 +784,14 @@ async def maketeam(interaction: discord.Interaction, teams: int) -> None:
         embed=embed,
     )
 
+    # ------------------------------------------------------------------
+    # 7. Offer to move teams to voice channels
+    # ------------------------------------------------------------------
+    move_teams: Dict[str, List[int]] = {}
+    for i, team in enumerate(drafted_teams, start=1):
+        move_teams[f"Team {i}"] = list(team)
+    await _maybe_prompt_move_vcs(interaction, move_teams)
+
 
 # ============================================================================
 # Snake Draft Helpers
@@ -768,18 +820,448 @@ def _get_draft_key(interaction: discord.Interaction) -> Tuple[int, int]:
     return (interaction.guild_id or 0, interaction.channel_id or 0)
 
 
-async def _advance_draft(draft: DraftSession, channel: discord.abc.Messageable) -> None:
+class ConfirmView(discord.ui.View):
+    """A reusable confirmation view with ✅ Confirm and ❌ Cancel buttons.
+
+    Only the user with `invoker_id` can interact with the buttons.
+    The view times out after 30 seconds, disabling all buttons.
+    """
+
+    def __init__(self, invoker_id: int, timeout: float = 30.0) -> None:
+        super().__init__(timeout=timeout)
+        self.invoker_id = invoker_id
+        self.confirmed: Optional[bool] = None
+
+    async def interaction_check(self, interaction: discord.Interaction) -> bool:
+        """Only allow the original invoker to click buttons."""
+        if interaction.user.id != self.invoker_id:
+            await interaction.response.send_message(
+                "❌ Only the draft organizer can use these buttons.",
+                ephemeral=True,
+            )
+            return False
+        return True
+
+    async def on_timeout(self) -> None:
+        """Disable all buttons when the view times out."""
+        for item in self.children:
+            if isinstance(item, discord.ui.Button):
+                item.disabled = True
+        # We can't edit the message from on_timeout without storing
+        # the message reference, so we just disable the items.
+
+    @discord.ui.button(label="Confirm", style=discord.ButtonStyle.danger, emoji="✅")
+    async def confirm_button(
+        self, interaction: discord.Interaction, button: discord.ui.Button
+    ) -> None:
+        self.confirmed = True
+        self.stop()
+
+    @discord.ui.button(label="Cancel", style=discord.ButtonStyle.secondary, emoji="❌")
+    async def cancel_button(
+        self, interaction: discord.Interaction, button: discord.ui.Button
+    ) -> None:
+        self.confirmed = False
+        self.stop()
+
+
+# ============================================================================
+# MoveVC — Move teams to voice channels after drafting
+# ============================================================================
+#
+# After /maketeam or a draft completes, the invoker is prompted with an
+# ephemeral "Move teams to VCs?" message.  If they click Yes, one ephemeral
+# message per team appears with a VC dropdown, Confirm Move, and Skip button.
+#
+# Confirming a team moves all its members (who are still in a VC) to the
+# chosen voice channel and dynamically removes that VC from the other
+# teams' dropdowns.
+# ============================================================================
+
+
+@dataclass
+class MoveVCSession:
+    """Tracks shared state for one moveVCs flow across multiple teams."""
+
+    guild: discord.Guild
+    invoker_id: int
+    # team label → list of member user IDs
+    teams: Dict[str, List[int]]
+    # All VCs in the invoker's category (candidates for selection)
+    category_vcs: List[discord.VoiceChannel] = field(default_factory=list)
+    # Channel IDs already confirmed for a team
+    confirmed_vc_ids: Set[int] = field(default_factory=set)
+    # References to all active MoveTeamViews for dynamic updates
+    views: List["MoveTeamView"] = field(default_factory=list)
+
+
+class MoveTeamView(discord.ui.View):
+    """Per-team view with a VC dropdown, Confirm Move, and Skip button.
+
+    Only the invoker can interact.  No timeout — persists until interacted
+    with or Discord's 15-minute interaction token expires.
+    """
+
+    def __init__(
+        self,
+        session: MoveVCSession,
+        team_label: str,
+        member_ids: List[int],
+    ) -> None:
+        super().__init__(timeout=None)
+        self.session = session
+        self.team_label = team_label
+        self.member_ids = member_ids
+        self.resolved = False  # True once confirmed or skipped
+        self.message: Optional[discord.Message] = None  # set after send
+
+        # Build the VC dropdown.
+        self.vc_select = discord.ui.Select(
+            placeholder="Select a voice channel…",
+            min_values=1,
+            max_values=1,
+            options=self._build_options(),
+        )
+        self.vc_select.callback = self._select_callback
+        self.add_item(self.vc_select)
+
+    # ------------------------------------------------------------------
+    # Helpers
+    # ------------------------------------------------------------------
+
+    def _build_options(self) -> List[discord.SelectOption]:
+        """Build dropdown options from category VCs, excluding confirmed ones."""
+        options = []
+        for vc in self.session.category_vcs:
+            if vc.id not in self.session.confirmed_vc_ids:
+                label = vc.name
+                # Show current member count as description
+                member_count = sum(1 for m in vc.members if not m.bot)
+                desc = f"{member_count} member{'s' if member_count != 1 else ''} currently"
+                options.append(
+                    discord.SelectOption(
+                        label=label,
+                        value=str(vc.id),
+                        description=desc,
+                    )
+                )
+        # Discord requires at least one option.
+        if not options:
+            options.append(
+                discord.SelectOption(
+                    label="No channels available",
+                    value="none",
+                    description="All VCs in this category have been assigned.",
+                )
+            )
+        return options
+
+    def _build_embed(self) -> discord.Embed:
+        """Build the embed for this team's move message."""
+        member_mentions = "\n".join(f"• <@{uid}>" for uid in self.member_ids)
+        embed = discord.Embed(
+            title=f"🔀  Move {self.team_label}",
+            color=discord.Color.blurple(),
+            description=(
+                f"Select a voice channel and click **Confirm Move** to "
+                f"move these members:\n\n{member_mentions}"
+            ),
+        )
+        embed.set_footer(
+            text="⚠️ These controls expire 15 minutes after they appear (Discord limitation)."
+        )
+        return embed
+
+    async def refresh_dropdown(self) -> None:
+        """Rebuild dropdown options and edit the message to reflect changes."""
+        if self.resolved or self.message is None:
+            return
+        self.vc_select.options = self._build_options()
+        try:
+            await self.message.edit(view=self)
+        except discord.NotFound:
+            pass  # Message was deleted
+
+    # ------------------------------------------------------------------
+    # Interaction guard
+    # ------------------------------------------------------------------
+
+    async def interaction_check(self, interaction: discord.Interaction) -> bool:
+        if interaction.user.id != self.session.invoker_id:
+            await interaction.response.send_message(
+                "❌ Only the person who created the teams can use these controls.",
+                ephemeral=True,
+            )
+            return False
+        return True
+
+    # ------------------------------------------------------------------
+    # Callbacks
+    # ------------------------------------------------------------------
+
+    async def _select_callback(self, interaction: discord.Interaction) -> None:
+        """Acknowledge the dropdown selection (no-op, value read on confirm)."""
+        await interaction.response.defer()
+
+    @discord.ui.button(label="Confirm Move", style=discord.ButtonStyle.success, emoji="✅")
+    async def confirm_button(
+        self, interaction: discord.Interaction, button: discord.ui.Button
+    ) -> None:
+        # Read the selected VC.
+        selected_values = self.vc_select.values
+        if not selected_values or selected_values[0] == "none":
+            await interaction.response.send_message(
+                "❌ Please select a voice channel first.",
+                ephemeral=True,
+            )
+            return
+
+        vc_id = int(selected_values[0])
+
+        # Double-check that this VC hasn't been claimed since the dropdown was built.
+        if vc_id in self.session.confirmed_vc_ids:
+            await interaction.response.send_message(
+                "❌ That voice channel was already assigned to another team. "
+                "Please select a different one.",
+                ephemeral=True,
+            )
+            return
+
+        target_vc = self.session.guild.get_channel(vc_id)
+        if not isinstance(target_vc, discord.VoiceChannel):
+            await interaction.response.send_message(
+                "❌ Could not find that voice channel. It may have been deleted.",
+                ephemeral=True,
+            )
+            return
+
+        # Mark as resolved and disable controls.
+        self.resolved = True
+        self.session.confirmed_vc_ids.add(vc_id)
+        for item in self.children:
+            if isinstance(item, (discord.ui.Button, discord.ui.Select)):
+                item.disabled = True
+
+        # Move members.
+        moved = 0
+        for uid in self.member_ids:
+            member = self.session.guild.get_member(uid)
+            if member and member.voice and member.voice.channel:
+                try:
+                    await member.move_to(target_vc)
+                    moved += 1
+                except discord.Forbidden:
+                    pass  # Bot lacks Move Members permission for this user
+                except discord.HTTPException:
+                    pass  # Network/API error, skip silently
+
+        # Update the message to show completion.
+        done_embed = discord.Embed(
+            title=f"✅  {self.team_label} → {target_vc.name}",
+            color=discord.Color.green(),
+            description=f"Moved **{moved}** member{'s' if moved != 1 else ''} to **{target_vc.name}**.",
+        )
+        await interaction.response.edit_message(embed=done_embed, view=self)
+
+        # Update sibling dropdowns.
+        await _update_remaining_dropdowns(self.session)
+
+    @discord.ui.button(label="Skip", style=discord.ButtonStyle.secondary, emoji="⏭️")
+    async def skip_button(
+        self, interaction: discord.Interaction, button: discord.ui.Button
+    ) -> None:
+        self.resolved = True
+        for item in self.children:
+            if isinstance(item, (discord.ui.Button, discord.ui.Select)):
+                item.disabled = True
+
+        skip_embed = discord.Embed(
+            title=f"⏭️  {self.team_label} — Skipped",
+            color=discord.Color.light_grey(),
+            description="This team will not be moved.",
+        )
+        await interaction.response.edit_message(embed=skip_embed, view=self)
+
+
+async def _update_remaining_dropdowns(session: MoveVCSession) -> None:
+    """Rebuild dropdown options for all unresolved MoveTeamViews."""
+    for view in session.views:
+        await view.refresh_dropdown()
+
+
+class MovePromptView(discord.ui.View):
+    """Initial yes/no ephemeral prompt: 'Move teams to VCs?'
+
+    Only the invoker can interact.  No timeout.
+    """
+
+    def __init__(self, session: MoveVCSession) -> None:
+        super().__init__(timeout=None)
+        self.session = session
+
+    async def interaction_check(self, interaction: discord.Interaction) -> bool:
+        if interaction.user.id != self.session.invoker_id:
+            await interaction.response.send_message(
+                "❌ Only the person who created the teams can use these controls.",
+                ephemeral=True,
+            )
+            return False
+        return True
+
+    @discord.ui.button(label="Yes", style=discord.ButtonStyle.success, emoji="✅")
+    async def yes_button(
+        self, interaction: discord.Interaction, button: discord.ui.Button
+    ) -> None:
+        # Disable the prompt buttons.
+        for item in self.children:
+            if isinstance(item, discord.ui.Button):
+                item.disabled = True
+        await interaction.response.edit_message(
+            content="🔀 Sending voice channel selectors…",
+            view=self,
+        )
+        await _start_move_flow(interaction, self.session)
+
+    @discord.ui.button(label="No", style=discord.ButtonStyle.secondary, emoji="❌")
+    async def no_button(
+        self, interaction: discord.Interaction, button: discord.ui.Button
+    ) -> None:
+        for item in self.children:
+            if isinstance(item, discord.ui.Button):
+                item.disabled = True
+        await interaction.response.edit_message(
+            content="👍 No teams will be moved.",
+            view=self,
+        )
+
+
+async def _start_move_flow(
+    interaction: discord.Interaction, session: MoveVCSession
+) -> None:
+    """Send one ephemeral MoveTeamView per team via interaction followup."""
+    for team_label, member_ids in session.teams.items():
+        view = MoveTeamView(session, team_label, member_ids)
+        session.views.append(view)
+        embed = view._build_embed()
+        msg = await interaction.followup.send(
+            embed=embed,
+            view=view,
+            ephemeral=True,
+            wait=True,
+        )
+        view.message = msg
+
+
+async def _maybe_prompt_move_vcs(
+    interaction: discord.Interaction,
+    teams: Dict[str, List[int]],
+) -> None:
+    """If the invoker is in a VC whose category has other VCs, send the
+    move-to-VCs prompt as an ephemeral followup.
+
+    *teams* maps team labels to lists of member IDs.
+    """
+    guild = interaction.guild
+    if guild is None:
+        return
+
+    member = guild.get_member(interaction.user.id)
+    if member is None or member.voice is None or member.voice.channel is None:
+        return
+
+    invoker_vc = member.voice.channel
+    category = invoker_vc.category
+
+    if category is None:
+        return
+
+    # Gather all VCs in the same category (excluding the invoker's current VC).
+    category_vcs = [
+        ch for ch in category.voice_channels
+        if isinstance(ch, discord.VoiceChannel) and ch.id != invoker_vc.id
+    ]
+
+    if not category_vcs:
+        return  # No other VCs to move to
+
+    session = MoveVCSession(
+        guild=guild,
+        invoker_id=interaction.user.id,
+        teams=teams,
+        category_vcs=category_vcs,
+    )
+
+    prompt_view = MovePromptView(session)
+    await interaction.followup.send(
+        content="🔀 **Move teams to Voice Channels?**",
+        view=prompt_view,
+        ephemeral=True,
+    )
+
+
+
+async def _advance_draft(
+    draft: DraftSession,
+    channel: discord.abc.Messageable,
+    interaction: Optional[discord.Interaction] = None,
+) -> None:
     """Announce the next pick and start the 60-second timeout."""
     # Cancel any existing timeout.
     if draft.timeout_task and not draft.timeout_task.done():
         draft.timeout_task.cancel()
 
     if not draft.pool:
-        await _end_draft(draft, channel, reason="All members have been drafted!")
+        await _end_draft(draft, channel, reason="All members have been drafted!", interaction=interaction)
         return
 
-    if draft.turn_index >= len(draft.snake_order):
-        await _end_draft(draft, channel, reason="All draft rounds complete!")
+    if draft.turn_index >= len(draft.snake_order) and not draft.pending_bonus_picks:
+        await _end_draft(draft, channel, reason="All draft rounds complete!", interaction=interaction)
+        return
+
+    # ------------------------------------------------------------------
+    # Process bonus picks (queued from /draft-remove)
+    # ------------------------------------------------------------------
+    if draft.pending_bonus_picks:
+        bonus_captain_id = draft.pending_bonus_picks[0]  # peek, don't pop yet
+
+        # Auto-pick the last remaining player for the bonus captain.
+        if len(draft.pool) == 1:
+            draft.pending_bonus_picks.pop(0)
+            last_id = next(iter(draft.pool))
+            draft.pool.discard(last_id)
+            draft.teams[bonus_captain_id].append(last_id)
+
+            await channel.send(
+                f"Only one player left — <@{last_id}> has been automatically "
+                f"added to <@{bonus_captain_id}>'s team! (bonus pick)"
+            )
+            await _advance_draft(draft, channel, interaction=interaction)
+            return
+
+        # Announce the bonus pick turn.
+        draft.pending_bonus_picks.pop(0)
+        pool_mentions = ", ".join(f"<@{uid}>" for uid in draft.pool)
+        embed = discord.Embed(
+            title="🔄  Bonus Pick!",
+            color=discord.Color.red(),
+            description=(
+                f"<@{bonus_captain_id}>, you get a **bonus pick** because a "
+                f"player was removed from your team!\n"
+                f"Use `/pick member:@user` to select someone.\n\n"
+                f"**Available players** ({len(draft.pool)}):\n{pool_mentions}\n\n"
+                f"_You have **60 seconds** before a random pick is made for you._"
+            ),
+        )
+        await channel.send(content=f"<@{bonus_captain_id}>", embed=embed)
+
+        # Temporarily override the snake order so /pick sees this captain as current.
+        # We insert the bonus captain at the current turn_index position.
+        draft.snake_order.insert(draft.turn_index, bonus_captain_id)
+
+        # Start the auto-pick timeout.
+        draft.timeout_task = asyncio.create_task(
+            _auto_pick_after_timeout(draft, channel)
+        )
         return
 
     # Auto-pick the last remaining player instead of making a captain wait.
@@ -795,7 +1277,7 @@ async def _advance_draft(draft: DraftSession, channel: discord.abc.Messageable) 
             f"added to <@{captain_id}>'s team!"
         )
         # Recurse to handle end-of-draft (pool is now empty).
-        await _advance_draft(draft, channel)
+        await _advance_draft(draft, channel, interaction=interaction)
         return
 
     captain_id = draft.current_captain_id()
@@ -825,9 +1307,12 @@ async def _auto_pick_after_timeout(
     """Wait 60 seconds, then auto-pick a random member for the current captain."""
     await asyncio.sleep(60)
 
-    # If draft was cancelled during the wait, do nothing.
+    # If draft was cancelled or paused during the wait, do nothing.
     key = (draft.guild_id, draft.channel_id)
     if key not in active_drafts or active_drafts[key] is not draft:
+        return
+
+    if draft.paused:
         return
 
     if not draft.pool:
@@ -852,6 +1337,7 @@ async def _end_draft(
     draft: DraftSession,
     channel: discord.abc.Messageable,
     reason: str = "Draft ended.",
+    interaction: Optional[discord.Interaction] = None,
 ) -> None:
     """Post the final summary and clean up the draft session."""
     # Cancel timeout.
@@ -904,6 +1390,50 @@ async def _end_draft(
         )
 
     await channel.send(embed=embed)
+
+    # ------------------------------------------------------------------
+    # MoveVC prompt — offer to move teams to voice channels
+    # ------------------------------------------------------------------
+    # Build a team dict using captain display names as labels.
+    move_teams: Dict[str, List[int]] = {}
+    for captain_id in draft.captain_ids:
+        roster = draft.teams.get(captain_id, [])
+        # Include the captain in the move list.
+        all_members = [captain_id] + list(roster)
+        captain_label = f"<@{captain_id}>"
+        if guild:
+            captain_member = guild.get_member(captain_id)
+            if captain_member:
+                captain_label = captain_member.display_name
+        move_teams[f"{captain_label}'s Team"] = all_members
+
+    if interaction is not None:
+        # We have a fresh interaction — send ephemeral prompt.
+        await _maybe_prompt_move_vcs(interaction, move_teams)
+    elif guild is not None:
+        # Auto-pick timeout path — no interaction available.
+        # Send a regular (non-ephemeral) channel message locked to the invoker.
+        invoker_member = guild.get_member(draft.invoker_id)
+        if invoker_member and invoker_member.voice and invoker_member.voice.channel:
+            invoker_vc = invoker_member.voice.channel
+            category = invoker_vc.category
+            if category:
+                category_vcs = [
+                    ch for ch in category.voice_channels
+                    if isinstance(ch, discord.VoiceChannel) and ch.id != invoker_vc.id
+                ]
+                if category_vcs:
+                    session = MoveVCSession(
+                        guild=guild,
+                        invoker_id=draft.invoker_id,
+                        teams=move_teams,
+                        category_vcs=category_vcs,
+                    )
+                    prompt_view = MovePromptView(session)
+                    await channel.send(
+                        content=f"<@{draft.invoker_id}> 🔀 **Move teams to Voice Channels?**",
+                        view=prompt_view,
+                    )
 
 
 # ============================================================================
@@ -1106,6 +1636,15 @@ async def pick(interaction: discord.Interaction, member: discord.Member) -> None
         )
         return
 
+    # Block picks while the draft is paused.
+    if draft.paused:
+        await interaction.response.send_message(
+            "⏸️ The draft is currently **paused**. Wait for the organizer to "
+            "run `/draft-resume` before picking.",
+            ephemeral=True,
+        )
+        return
+
     # Only the current captain can pick.
     if interaction.user.id != draft.current_captain_id():
         await interaction.response.send_message(
@@ -1145,7 +1684,7 @@ async def pick(interaction: discord.Interaction, member: discord.Member) -> None
     # Advance to the next turn.
     channel = interaction.channel
     assert channel is not None
-    await _advance_draft(draft, channel)
+    await _advance_draft(draft, channel, interaction=interaction)
 
 
 # ============================================================================
@@ -1186,7 +1725,540 @@ async def draftstop(interaction: discord.Interaction) -> None:
 
     channel = interaction.channel
     assert channel is not None
-    await _end_draft(draft, channel, reason="Draft was stopped by the organizer.")
+    await _end_draft(draft, channel, reason="Draft was stopped by the organizer.", interaction=interaction)
+
+
+# ============================================================================
+# /draft-pause — Pause an active draft
+# ============================================================================
+
+
+@bot.tree.command(
+    name="draft-pause",
+    description="Pause the active draft (freezes timers, blocks picks).",
+)
+async def draft_pause(interaction: discord.Interaction) -> None:
+    """
+    Pause the active draft.  Only the original /draftstart invoker can do this.
+    Cancels the current pick timer and blocks /pick until resumed.
+    """
+    log_command(interaction, "draft-pause")
+    draft_key = _get_draft_key(interaction)
+    draft = active_drafts.get(draft_key)
+
+    if draft is None:
+        await interaction.response.send_message(
+            "❌ No active draft in this channel.",
+            ephemeral=True,
+        )
+        return
+
+    if interaction.user.id != draft.invoker_id:
+        await interaction.response.send_message(
+            f"❌ Only <@{draft.invoker_id}> (who started the draft) can pause it.",
+            ephemeral=True,
+        )
+        return
+
+    if draft.paused:
+        await interaction.response.send_message(
+            "ℹ️ The draft is already paused. Use `/draft-resume` to continue.",
+            ephemeral=True,
+        )
+        return
+
+    # Pause the draft and cancel the pick timer.
+    draft.paused = True
+    if draft.timeout_task and not draft.timeout_task.done():
+        draft.timeout_task.cancel()
+
+    embed = discord.Embed(
+        title="⏸️  Draft Paused",
+        color=discord.Color.light_grey(),
+        description=(
+            f"<@{interaction.user.id}> has paused the draft.\n\n"
+            f"All pick timers are frozen and `/pick` is disabled.\n"
+            f"Use `/draft-resume` to continue the draft."
+        ),
+    )
+    await interaction.response.send_message(embed=embed)
+
+
+# ============================================================================
+# /draft-resume — Resume a paused draft
+# ============================================================================
+
+
+@bot.tree.command(
+    name="draft-resume",
+    description="Resume a paused draft (restarts the pick timer).",
+)
+async def draft_resume(interaction: discord.Interaction) -> None:
+    """
+    Resume a paused draft.  Only the original /draftstart invoker can do this.
+    Restarts the 60-second pick timer from scratch and re-announces the
+    current captain's turn.
+    """
+    log_command(interaction, "draft-resume")
+    draft_key = _get_draft_key(interaction)
+    draft = active_drafts.get(draft_key)
+
+    if draft is None:
+        await interaction.response.send_message(
+            "❌ No active draft in this channel.",
+            ephemeral=True,
+        )
+        return
+
+    if interaction.user.id != draft.invoker_id:
+        await interaction.response.send_message(
+            f"❌ Only <@{draft.invoker_id}> (who started the draft) can resume it.",
+            ephemeral=True,
+        )
+        return
+
+    if not draft.paused:
+        await interaction.response.send_message(
+            "ℹ️ The draft is not paused.",
+            ephemeral=True,
+        )
+        return
+
+    # Unpause the draft.
+    draft.paused = False
+
+    embed = discord.Embed(
+        title="▶️  Draft Resumed",
+        color=discord.Color.green(),
+        description=(
+            f"<@{interaction.user.id}> has resumed the draft.\n\n"
+            f"The pick timer has been restarted from scratch."
+        ),
+    )
+    await interaction.response.send_message(embed=embed)
+
+    # Re-announce the current turn and start a fresh 60-second timer.
+    channel = interaction.channel
+    assert channel is not None
+    await _advance_draft(draft, channel)
+
+
+# ============================================================================
+# /draft-remove — Remove a member from an active draft
+# ============================================================================
+
+
+@bot.tree.command(
+    name="draft-remove",
+    description="Remove a member from the active draft (organizer only).",
+)
+@app_commands.describe(member="The member to remove from the draft")
+async def draft_remove(
+    interaction: discord.Interaction, member: discord.Member
+) -> None:
+    """
+    Remove a member from an active draft.  Only the person who started the
+    draft can use this.
+
+    Two confirmation tiers:
+      - If the member is in the draft pool (not yet picked): single warning.
+      - If the member is on a team: two warnings, and the captain whose team
+        they were on gets a bonus pick queued after the current turn.
+    """
+    log_command(interaction, "draft-remove", targets=[member.id])
+    draft_key = _get_draft_key(interaction)
+    draft = active_drafts.get(draft_key)
+
+    # ------------------------------------------------------------------
+    # 1. Validate draft exists
+    # ------------------------------------------------------------------
+    if draft is None:
+        await interaction.response.send_message(
+            "❌ No active draft in this channel.",
+            ephemeral=True,
+        )
+        return
+
+    # ------------------------------------------------------------------
+    # 2. Only the draft invoker can remove
+    # ------------------------------------------------------------------
+    if interaction.user.id != draft.invoker_id:
+        await interaction.response.send_message(
+            f"❌ Only <@{draft.invoker_id}> (who started the draft) can remove members.",
+            ephemeral=True,
+        )
+        return
+
+    # ------------------------------------------------------------------
+    # 3. Find where the member is in the draft
+    # ------------------------------------------------------------------
+    in_pool = member.id in draft.pool
+
+    # Check if they're on a team.
+    on_team_captain_id: Optional[int] = None
+    for captain_id, roster in draft.teams.items():
+        if member.id in roster:
+            on_team_captain_id = captain_id
+            break
+
+    is_captain = member.id in set(draft.captain_ids)
+
+    if not in_pool and on_team_captain_id is None:
+        if is_captain:
+            await interaction.response.send_message(
+                f"❌ **{member.display_name}** is a captain and cannot be removed.",
+                ephemeral=True,
+            )
+        else:
+            await interaction.response.send_message(
+                f"❌ **{member.display_name}** is not in the draft (not in the pool "
+                f"and not on any team).",
+                ephemeral=True,
+            )
+        return
+
+    # ------------------------------------------------------------------
+    # 4A. Member is in the pool (not yet picked) — single warning
+    # ------------------------------------------------------------------
+    if in_pool:
+        view = ConfirmView(invoker_id=interaction.user.id)
+        await interaction.response.send_message(
+            f"⚠️ Are you sure you want to remove **{member.display_name}** "
+            f"from the draft pool?\n\n"
+            f"They will be removed entirely and cannot be re-added "
+            f"(use `/draft-include` to add someone new instead).",
+            view=view,
+            ephemeral=True,
+        )
+        await view.wait()
+
+        if not view.confirmed:
+            await interaction.followup.send(
+                f"❌ Removal of **{member.display_name}** cancelled.",
+                ephemeral=True,
+            )
+            return
+
+        # Re-validate the draft is still active and member is still in pool.
+        if draft_key not in active_drafts or active_drafts[draft_key] is not draft:
+            await interaction.followup.send(
+                "❌ The draft has ended since you started this action.",
+                ephemeral=True,
+            )
+            return
+
+        if member.id not in draft.pool:
+            await interaction.followup.send(
+                f"❌ **{member.display_name}** is no longer in the draft pool.",
+                ephemeral=True,
+            )
+            return
+
+        # Execute the removal.
+        draft.pool.discard(member.id)
+
+        # Recalculate snake order for the new pool size.
+        remaining_picks = len(draft.pool)
+        if remaining_picks > 0:
+            new_order = _get_snake_order(draft.captain_ids, remaining_picks)
+            # Preserve picks already made: keep turn_index, replace future order.
+            draft.snake_order = (
+                draft.snake_order[:draft.turn_index] + new_order
+            )
+
+        # Public announcement.
+        channel = interaction.channel
+        assert channel is not None
+        await channel.send(
+            f"🚫 **{member.display_name}** has been removed from the draft pool "
+            f"by <@{interaction.user.id}>."
+        )
+
+        await interaction.followup.send(
+            f"✅ **{member.display_name}** has been removed from the draft pool.",
+            ephemeral=True,
+        )
+        return
+
+    # ------------------------------------------------------------------
+    # 4B. Member is on a team — two-tier warning
+    # ------------------------------------------------------------------
+    assert on_team_captain_id is not None
+
+    # First warning.
+    view1 = ConfirmView(invoker_id=interaction.user.id)
+    await interaction.response.send_message(
+        f"⚠️ Are you sure you want to remove **{member.display_name}** "
+        f"from the draft?\n\n"
+        f"They are currently on <@{on_team_captain_id}>'s team.",
+        view=view1,
+        ephemeral=True,
+    )
+    await view1.wait()
+
+    if not view1.confirmed:
+        await interaction.followup.send(
+            f"❌ Removal of **{member.display_name}** cancelled.",
+            ephemeral=True,
+        )
+        return
+
+    # Second warning — emphasize the team impact.
+    view2 = ConfirmView(invoker_id=interaction.user.id)
+    await interaction.followup.send(
+        f"⚠️⚠️ **Second confirmation required.**\n\n"
+        f"**{member.display_name}** is on <@{on_team_captain_id}>'s team. "
+        f"Removing them will:\n"
+        f"• Remove them from the draft entirely\n"
+        f"• Give <@{on_team_captain_id}> a **bonus pick** after the current turn\n\n"
+        f"Are you **absolutely sure**?",
+        view=view2,
+        ephemeral=True,
+    )
+    await view2.wait()
+
+    if not view2.confirmed:
+        await interaction.followup.send(
+            f"❌ Removal of **{member.display_name}** cancelled.",
+            ephemeral=True,
+        )
+        return
+
+    # Re-validate the draft is still active.
+    if draft_key not in active_drafts or active_drafts[draft_key] is not draft:
+        await interaction.followup.send(
+            "❌ The draft has ended since you started this action.",
+            ephemeral=True,
+        )
+        return
+
+    # Re-check the member is still on that team.
+    if member.id not in draft.teams.get(on_team_captain_id, []):
+        await interaction.followup.send(
+            f"❌ **{member.display_name}** is no longer on "
+            f"<@{on_team_captain_id}>'s team.",
+            ephemeral=True,
+        )
+        return
+
+    # Execute the removal from team.
+    draft.teams[on_team_captain_id].remove(member.id)
+
+    # Queue a bonus pick for the affected captain.
+    draft.pending_bonus_picks.append(on_team_captain_id)
+
+    # Public announcement.
+    channel = interaction.channel
+    assert channel is not None
+    await channel.send(
+        f"🚫 **{member.display_name}** has been removed from "
+        f"<@{on_team_captain_id}>'s team by <@{interaction.user.id}>.\n"
+        f"<@{on_team_captain_id}> will get a **bonus pick** after the current turn."
+    )
+
+    await interaction.followup.send(
+        f"✅ **{member.display_name}** has been removed from "
+        f"<@{on_team_captain_id}>'s team.",
+        ephemeral=True,
+    )
+
+
+# ============================================================================
+# /draft-include — Add a member to an active draft
+# ============================================================================
+
+
+@bot.tree.command(
+    name="draft-include",
+    description="Add a member to the active draft pool (organizer only).",
+)
+@app_commands.describe(member="The member to add to the draft pool")
+async def draft_include(
+    interaction: discord.Interaction, member: discord.Member
+) -> None:
+    """
+    Add a member to an active draft's pool.  Only the person who started
+    the draft can use this.  The member does NOT need to be in the voice
+    channel (for cases where someone is running late or can't join the call).
+    """
+    log_command(interaction, "draft-include", targets=[member.id])
+    draft_key = _get_draft_key(interaction)
+    draft = active_drafts.get(draft_key)
+
+    # ------------------------------------------------------------------
+    # 1. Validate draft exists
+    # ------------------------------------------------------------------
+    if draft is None:
+        await interaction.response.send_message(
+            "❌ No active draft in this channel.",
+            ephemeral=True,
+        )
+        return
+
+    # ------------------------------------------------------------------
+    # 2. Only the draft invoker can include
+    # ------------------------------------------------------------------
+    if interaction.user.id != draft.invoker_id:
+        await interaction.response.send_message(
+            f"❌ Only <@{draft.invoker_id}> (who started the draft) can add members.",
+            ephemeral=True,
+        )
+        return
+
+    # ------------------------------------------------------------------
+    # 3. Validate the member isn't already in the draft
+    # ------------------------------------------------------------------
+    if member.bot:
+        await interaction.response.send_message(
+            "🤖 Bots cannot be added to the draft.",
+            ephemeral=True,
+        )
+        return
+
+    if member.id in draft.pool:
+        await interaction.response.send_message(
+            f"ℹ️ **{member.display_name}** is already in the draft pool.",
+            ephemeral=True,
+        )
+        return
+
+    if member.id in set(draft.captain_ids):
+        await interaction.response.send_message(
+            f"ℹ️ **{member.display_name}** is already a captain in this draft.",
+            ephemeral=True,
+        )
+        return
+
+    for captain_id, roster in draft.teams.items():
+        if member.id in roster:
+            await interaction.response.send_message(
+                f"ℹ️ **{member.display_name}** is already on "
+                f"<@{captain_id}>'s team.",
+                ephemeral=True,
+            )
+            return
+
+    # ------------------------------------------------------------------
+    # 4. Confirmation
+    # ------------------------------------------------------------------
+    view = ConfirmView(invoker_id=interaction.user.id)
+    await interaction.response.send_message(
+        f"Are you sure you want to add **{member.display_name}** to the "
+        f"draft pool?\n\n"
+        f"They will be available for any captain to pick on their turn.",
+        view=view,
+        ephemeral=True,
+    )
+    await view.wait()
+
+    if not view.confirmed:
+        await interaction.followup.send(
+            f"❌ Addition of **{member.display_name}** cancelled.",
+            ephemeral=True,
+        )
+        return
+
+    # Re-validate the draft is still active.
+    if draft_key not in active_drafts or active_drafts[draft_key] is not draft:
+        await interaction.followup.send(
+            "❌ The draft has ended since you started this action.",
+            ephemeral=True,
+        )
+        return
+
+    if member.id in draft.pool:
+        await interaction.followup.send(
+            f"ℹ️ **{member.display_name}** was already added to the pool.",
+            ephemeral=True,
+        )
+        return
+
+    # ------------------------------------------------------------------
+    # 5. Execute the inclusion
+    # ------------------------------------------------------------------
+    draft.pool.add(member.id)
+
+    # Recalculate snake order to account for the extra player.
+    remaining_picks = len(draft.pool)
+    new_order = _get_snake_order(draft.captain_ids, remaining_picks)
+    draft.snake_order = (
+        draft.snake_order[:draft.turn_index] + new_order
+    )
+
+    # Public announcement.
+    channel = interaction.channel
+    assert channel is not None
+    await channel.send(
+        f"➕ **{member.display_name}** has been added to the draft pool "
+        f"by <@{interaction.user.id}>!"
+    )
+
+    await interaction.followup.send(
+        f"✅ **{member.display_name}** has been added to the draft pool.",
+        ephemeral=True,
+    )
+
+
+# ============================================================================
+# /coinflip — Flip a coin
+# ============================================================================
+
+
+@bot.tree.command(
+    name="coinflip",
+    description="Flip a coin — Heads or Tails!",
+)
+async def coinflip(interaction: discord.Interaction) -> None:
+    """Flip a coin and announce the result."""
+    log_command(interaction, "coinflip")
+    result = random.choice(["Heads", "Tails"])
+    emoji = "🪙"
+    face_emoji = "👑" if result == "Heads" else "🌿"
+
+    embed = discord.Embed(
+        title=f"{emoji}  Coin Flip!",
+        color=discord.Color.gold(),
+        description=f"{face_emoji} **{result}!**",
+    )
+    embed.set_footer(text=f"Flipped by {interaction.user.display_name}")
+    await interaction.response.send_message(embed=embed)
+
+
+# ============================================================================
+# /roll — Roll a die
+# ============================================================================
+
+
+@bot.tree.command(
+    name="roll",
+    description="Roll a die with N sides (default: 6).",
+)
+@app_commands.describe(sides="Number of sides on the die (2–100, default 6)")
+async def roll(
+    interaction: discord.Interaction, sides: Optional[int] = 6
+) -> None:
+    """Roll a die with the specified number of sides."""
+    log_command(interaction, "roll")
+
+    if sides is None:
+        sides = 6
+
+    if sides < 2 or sides > 100:
+        await interaction.response.send_message(
+            "❌ Sides must be between **2** and **100**.",
+            ephemeral=True,
+        )
+        return
+
+    result = random.randint(1, sides)
+
+    embed = discord.Embed(
+        title="🎲  Dice Roll!",
+        color=discord.Color.blue(),
+        description=f"Rolling a **d{sides}**...\n\n🎯 **{result}**",
+    )
+    embed.set_footer(text=f"Rolled by {interaction.user.display_name}")
+    await interaction.response.send_message(embed=embed)
 
 
 # ============================================================================
